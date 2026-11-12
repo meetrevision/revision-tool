@@ -21,7 +21,7 @@ final class FakeWinPackageService() extends WinPackageService {
   }
 
   @override
-  Future<Result<void>> uninstall() async {
+  Future<Result<void>> uninstall({bool packageOnly = false}) async {
     return const Result<void>.success(null);
   }
 }

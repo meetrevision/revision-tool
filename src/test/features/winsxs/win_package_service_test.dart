@@ -3,9 +3,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:revitool/core/error/result.dart';
 import 'package:revitool/core/services/win_registry_service.dart';
+import 'package:revitool/features/tweaks/security/security_service.dart';
 import 'package:revitool/features/winsxs/winsxs.dart';
 
 class MockWinPackageRepository() extends Mock implements WinPackageRepository;
+class MockSecurityService() extends Mock implements SecurityService;
 
 void main() {
   setUpAll(() {
@@ -226,6 +228,40 @@ void main() {
       await expectLater(service.uninstall(), completion(isA<Success<void>>()));
 
       verify(() => repository.removePackages(.systemComponentsRemoval)).called(1);
+    });
+
+    test('calls repository.removePackages when packageOnly is true', () async {
+      await expectLater(service.uninstall(packageOnly: true), completion(isA<Success<void>>()));
+
+      verify(() => repository.removePackages(.systemComponentsRemoval)).called(1);
+    });
+  });
+
+  group('DefenderRemovalService.uninstall', () {
+    late MockWinPackageRepository repository;
+    late MockSecurityService security;
+    late DefenderRemovalService service;
+
+    setUp(() {
+      repository = MockWinPackageRepository();
+      security = MockSecurityService();
+      service = DefenderRemovalService(security: security, repository: repository);
+      when(() => repository.removePackages(any())).thenAnswer((_) async {});
+      when(() => security.enableDefenderCLI()).thenAnswer((_) async {});
+    });
+
+    test('calls security.enableDefenderCLI when packageOnly is false', () async {
+      await expectLater(service.uninstall(), completion(isA<Success<void>>()));
+
+      verify(() => security.enableDefenderCLI()).called(1);
+      verifyNever(() => repository.removePackages(any()));
+    });
+
+    test('calls repository.removePackages when packageOnly is true', () async {
+      await expectLater(service.uninstall(packageOnly: true), completion(isA<Success<void>>()));
+
+      verify(() => repository.removePackages(.defenderRemoval)).called(1);
+      verifyNever(() => security.enableDefenderCLI());
     });
   });
 }
