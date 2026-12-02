@@ -74,12 +74,18 @@ bool isProcessRunning(String name) {
   });
 }
 
-/// PowerShell helper for executing commands with faster startup time
+/// PowerShell helper for executing commands with faster startup time.
+///
+/// Throws a [ProcessException] on a non-zero exit unless [throwOnError] is
+/// false, which returns the raw [ProcessResult] so the caller can classify the
+/// exit code itself. Use that for commands whose failure is data rather than a
+/// fault, such as package installs where Windows reports a specific HRESULT.
 Future<ProcessResult> runPSCommand(
   String command, {
   bool stdout = false,
   bool loggerInfoOutput = true,
   bool encodedCommand = false,
+  bool throwOnError = true,
 }) async {
   final args = <String>[
     '-NoProfile',
@@ -104,7 +110,9 @@ Future<ProcessResult> runPSCommand(
         error: result.stderr,
         stackTrace: StackTrace.current,
       );
-      throw ProcessException('powershell.exe', args, result.stderr.toString(), result.exitCode);
+      if (throwOnError) {
+        throw ProcessException('powershell.exe', args, result.stderr.toString(), result.exitCode);
+      }
     }
     if (loggerInfoOutput) {
       logger.i('ps_command: $command; ${stdout ? result.stdout : ''}');

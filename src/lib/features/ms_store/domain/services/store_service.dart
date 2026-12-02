@@ -13,6 +13,7 @@ import '../../../../utils.dart';
 import '../../data/repositories/ms_store_repository.dart';
 import '../../data/services/package_file_service.dart';
 
+import '../entities/appx_install_outcome.dart';
 import '../entities/package_info.dart';
 import '../entities/package_version.dart';
 import '../entities/product_details.dart';
@@ -402,7 +403,16 @@ final class const StoreService({
     });
   }
 
-  /// Installs a mixed set of downloads. UWP dependencies are installed first.
+  /// Installs a mixed set of downloads.
+  ///
+  /// UWP packages are installed as main-plus-dependencies in one transaction
+  /// per app, and a dependency already present at an equal or newer version is
+  /// skipped before Windows is asked to install it. That is the condition that
+  /// used to fail with `0x80073D06` and abort the rest of the batch.
+  ///
+  /// A package-level failure is recorded in the result map instead of being
+  /// thrown, so later packages still install. [ProcessResult.exitCode] is 0
+  /// only when the package is present and usable.
   Future<Result<IMap<String, ProcessResult>>> install({
     required ISet<StorePackageFileDownload> downloads,
   }) async {
@@ -411,45 +421,183 @@ final class const StoreService({
         throw ArgumentError.value(downloads, 'downloads', 'Must not be empty');
       }
 
-      // ISet iteration preserves insertion order; concat deps-first without
-      // allocating an intermediate growable List.
-      final IList<StorePackageFileDownload> ordered = downloads
-          .where((d) => d.appType == .uwp && d.package.isDependency)
-          .followedBy(downloads.where((d) => !(d.appType == .uwp && d.package.isDependency)))
-          .toIList();
-
       // Mutable buffer, locked into an IMap once at the end: one O(n) build
       // instead of an n-deep unflushed chain of `IMap.add` nodes.
       final results = <String, ProcessResult>{};
-      for (final download in ordered) {
-        final PackageInfo package = download.package;
-        if (package.hasDigest) {
-          final bool ok = await _fileService.verifyFileDigest(
-            file: File(download.path),
-            digest: package.digest!,
-            algorithm: package.algorithm!,
-          );
-          if (!ok) {
-            throw Exception('Hash verification failed for ${package.progressName}');
-          }
-          logger.i('Hash verified for ${package.progressName}');
-        } else {
-          logger.w('Hash verification unavailable for ${package.progressName}');
-        }
 
-        final ProcessResult installResult = switch (download.appType) {
-          .uwp => await _fileService.runAppxInstall(File(download.path).path),
-          .win32 => await _fileService.runWin32Install(
+      // A shared dependency can appear in more than one product's download
+      // set; hash it once.
+      final digests = <String, bool>{};
+      final installedCache = <String, List<({String version, String architecture})>>{};
+
+      // Dependencies this run actually installed, in order: the files handed to
+      // each app transaction. A dependency Windows declined as a downgrade is
+      // already registered at a higher version, and re-offering the older file
+      // would make the transaction fail the same way.
+      final provided = <String>{};
+
+      final IList<StorePackageFileDownload> win32 = downloads
+          .where((d) => d.appType == .win32)
+          .toIList();
+      final IList<StorePackageFileDownload> uwpDependencies = downloads
+          .where((d) => d.appType == .uwp && d.package.isDependency)
+          .toIList();
+      final IList<StorePackageFileDownload> uwpApps = downloads
+          .where((d) => d.appType == .uwp && !d.package.isDependency)
+          .toIList();
+
+      // Win32 installers are independent of the AppX graph, so they run first
+      // and a failing AppX cannot leave them uninstalled.
+      for (final download in win32) {
+        final PackageInfo package = download.package;
+        if (!await _verifyDigest(download, digests)) {
+          results[package.id] = _failure('Hash verification failed for ${package.progressName}');
+          continue;
+        }
+        try {
+          final ProcessResult result = await _fileService.runWin32Install(
             File(download.path).path,
             package.commandLines?.split(' ') ?? const [],
-          ),
-        };
-        results[package.id] = installResult;
-        if (installResult.exitCode == 0) _unlockFile(download.path);
+          );
+          results[package.id] = result;
+          if (result.exitCode == 0) _unlockFile(download.path);
+        } on Exception catch (error) {
+          logger.e('win32 install failed: ${package.progressName}', error: error);
+          results[package.id] = _failure(error.toString());
+        }
       }
+
+      for (final download in uwpDependencies) {
+        final PackageInfo package = download.package;
+        if (!await _verifyDigest(download, digests)) {
+          results[package.id] = _failure('Hash verification failed for ${package.progressName}');
+          continue;
+        }
+
+        // Skip what Windows would reject anyway: an equal or newer build of
+        // the same framework is already registered for the same architecture,
+        // usually pulled in by Windows Update or another Store app. Comparing
+        // per architecture matters - Windows Update can push a newer x64
+        // framework while the x86 copy is older or absent.
+        final String? name = _identityNameOf(package);
+        final PackageVersion? offered = PackageVersion.fromPackageName(package.progressName);
+        if (name != null && offered != null) {
+          final List<({String version, String architecture})> installed = installedCache[name] ??=
+              await _fileService.installedPackages(name);
+          final PackageVersion? current = _newestFor(installed, package.arch);
+          if (current != null && current.compareTo(offered) >= 0) {
+            logger.i('dependency ${package.progressName} already satisfied by $current');
+            results[package.id] = _success();
+            _unlockFile(download.path);
+            continue;
+          }
+        }
+
+        final AppxInstallOutcome outcome = await _fileService.installAppx(path: download.path);
+        results[package.id] = _record(download, package, outcome);
+        if (outcome.ok) provided.add(download.path);
+      }
+
+      final List<String> satisfiedDependencies = provided.toList(growable: false);
+
+      for (final download in uwpApps) {
+        final PackageInfo package = download.package;
+        if (!await _verifyDigest(download, digests)) {
+          results[package.id] = _failure('Hash verification failed for ${package.progressName}');
+          continue;
+        }
+
+        final AppxInstallOutcome outcome = await _fileService.installAppx(
+          path: download.path,
+          dependencies: satisfiedDependencies,
+        );
+        results[package.id] = _record(download, package, outcome);
+      }
+
       return .fromEntries(results.entries);
     });
   }
+
+  /// Stores [outcome] as a [ProcessResult] and releases the file lock when the
+  /// package ended up installed.
+  ProcessResult _record(
+    StorePackageFileDownload download,
+    PackageInfo package,
+    AppxInstallOutcome outcome,
+  ) {
+    if (outcome.ok) {
+      _unlockFile(download.path);
+      return _success();
+    }
+
+    // A newer build is already registered - the package is present, which is
+    // the state the caller asked for.
+    if (outcome.isAlreadySatisfied) {
+      logger.w('${package.progressName}: already installed at a newer version');
+      _unlockFile(download.path);
+      return _success();
+    }
+
+    logger.e(
+      'appx install failed: ${package.progressName} '
+      'hresult=${outcome.hresult} message=${outcome.message}',
+    );
+    return _failure('${outcome.hresult} ${outcome.message}'.trim());
+  }
+
+  /// Verifies a package hash once per path. Packages without a published
+  /// digest are let through, matching the Store behaviour.
+  Future<bool> _verifyDigest(StorePackageFileDownload download, Map<String, bool> cache) async {
+    final String path = File(download.path).path;
+    final bool? cached = cache[path];
+    if (cached != null) return cached;
+
+    final PackageInfo package = download.package;
+    if (!package.hasDigest) {
+      logger.w('Hash verification unavailable for ${package.progressName}');
+      return cache[path] = true;
+    }
+
+    final bool ok = await _fileService.verifyFileDigest(
+      file: File(path),
+      digest: package.digest!,
+      algorithm: package.algorithm!,
+    );
+    if (ok) logger.i('Hash verified for ${package.progressName}');
+    return cache[path] = ok;
+  }
+
+  /// Newest registered build of [arch] among [installed], or `null` when the
+  /// framework is absent for that architecture.
+  ///
+  /// An empty or unknown architecture never matches: skipping a dependency on
+  /// incomplete information would leave the app without a framework it needs,
+  /// so the install is attempted instead and Windows has the final say.
+  PackageVersion? _newestFor(List<({String version, String architecture})> installed, String arch) {
+    final String wanted = arch.trim().toLowerCase();
+    if (wanted.isEmpty) return null;
+
+    PackageVersion? newest;
+    for (final package in installed) {
+      if (package.architecture != wanted) continue;
+      final PackageVersion? version = PackageVersion.tryParse(package.version);
+      if (version == null) continue;
+      if (newest == null || version.compareTo(newest) > 0) newest = version;
+    }
+    return newest;
+  }
+
+  /// Package identity name from the moniker
+  /// (`Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64__8wekyb3d8bbwe`),
+  /// or `null` when the name is not part of the download.
+  String? _identityNameOf(PackageInfo package) => switch (package.progressName.split('_')) {
+    [final String name, _, ...] when name.isNotEmpty => name,
+    _ => null,
+  };
+
+  ProcessResult _success() => ProcessResult(0, 0, '', '');
+
+  ProcessResult _failure(String stderr) => ProcessResult(0, 1, '', stderr);
 
   Future<Result<void>> cleanup() => run(() async {
     releaseDownloadLocks();
