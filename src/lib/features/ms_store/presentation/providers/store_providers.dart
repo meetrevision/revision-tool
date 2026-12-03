@@ -61,6 +61,7 @@ class StoreController() extends _$StoreController {
 
   CancelToken? _cancelToken;
   Timer? _progressTimer;
+  bool _skipInstalled = false;
 
   // Mutable pending buffer for high-frequency progress callbacks.
   // Locked into IMap only on flush (every 300ms), so per-chunk updates stay O(1).
@@ -89,13 +90,13 @@ class StoreController() extends _$StoreController {
     required String productId,
     StoreRing ring = .releasePreview,
     StoreArch arch = .auto,
-  }) => _start(productId: productId, ring: ring, arch: arch, install: false);
+  }) => _start(productId: productId, ring: ring, arch: arch, install: false, skipInstalled: false);
 
   Future<void> downloadAndInstall({
     required String productId,
     StoreRing ring = .releasePreview,
     StoreArch arch = .auto,
-  }) => _start(productId: productId, ring: ring, arch: arch, install: true);
+  }) => _start(productId: productId, ring: ring, arch: arch, install: true, skipInstalled: true);
 
   Future<void> downloadPackages({
     required String productId,
@@ -107,6 +108,7 @@ class StoreController() extends _$StoreController {
     ring: ring,
     arch: .auto,
     install: install,
+    skipInstalled: false,
     existingPackages: IMap({productId: packages}),
   );
 
@@ -163,6 +165,7 @@ class StoreController() extends _$StoreController {
     _cancelToken?.cancel();
     _progressTimer?.cancel();
     _progressTimer = null;
+    _skipInstalled = false;
     _pendingProgress.clear();
     _pendingTotals = _zeroTotals;
     final StoreService service = ref.read(storeServiceProvider)..releaseDownloadLocks();
@@ -177,8 +180,12 @@ class StoreController() extends _$StoreController {
     );
   }
 
-  String? downloadFolderPath() =>
-      state.sessionDownloads.isEmpty ? null : File(state.sessionDownloads.first.path).parent.path;
+  String? downloadFolderPath() {
+    final StorePackageFileDownload? downloaded = state.sessionDownloads
+        .where((d) => d.path.isNotEmpty)
+        .firstOrNull;
+    return downloaded == null ? null : File(downloaded.path).parent.path;
+  }
 
   Future<void> installCurrentDownload() async {
     await state.download.maybeMap(
@@ -195,10 +202,12 @@ class StoreController() extends _$StoreController {
     required StoreRing ring,
     required StoreArch arch,
     required bool install,
+    required bool skipInstalled,
     StorePackagesByProductId? existingPackages,
   }) async {
     _cancelToken?.cancel();
     _cancelToken = CancelToken();
+    _skipInstalled = skipInstalled;
     _progressTimer?.cancel();
     _progressTimer = null;
     _pendingProgress.clear();
@@ -281,6 +290,7 @@ class StoreController() extends _$StoreController {
             ring: state.ring,
             packagesByProductId: packages,
             cancelToken: cancelToken,
+            skipInstalled: _skipInstalled,
             onProgress: (p) => _onProgress(p, productId),
           )
           .then((r) => r.when(success: (v) => v, failure: (e) => throw e));
@@ -316,7 +326,7 @@ class StoreController() extends _$StoreController {
 
     final IMap<String, ProcessResult> result = await ref
         .read(storeServiceProvider)
-        .install(downloads: state.sessionDownloads)
+        .install(downloads: state.sessionDownloads, skipInstalled: _skipInstalled)
         .then((r) => r.when(success: (v) => v, failure: (e) => throw e));
 
     if (_cancelToken?.isCancelled == true) return;
@@ -383,10 +393,7 @@ class StoreSearch() extends _$StoreSearch {
         .read(storeServiceProvider)
         .searchProducts(query);
     if (!ref.mounted) return;
-    state = result.when(
-      success: (p) => .data(p),
-      failure: (e) => .error(e, .current),
-    );
+    state = result.when(success: (p) => .data(p), failure: (e) => .error(e, .current));
   }
 }
 

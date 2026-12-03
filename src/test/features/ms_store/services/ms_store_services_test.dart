@@ -9,6 +9,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:revitool/core/error/app_exception.dart';
 import 'package:revitool/core/error/result.dart';
 import 'package:revitool/core/network/api_client.dart';
+import 'package:revitool/features/appx/appx.dart';
 import 'package:revitool/features/ms_store/data/cache/store_cache.dart';
 import 'package:revitool/features/ms_store/data/datasources/fe3_delivery_client.dart';
 import 'package:revitool/features/ms_store/data/datasources/store_catalog_client.dart';
@@ -23,6 +24,8 @@ import 'package:revitool/features/ms_store/domain/entities/search_product.dart';
 import 'package:revitool/features/ms_store/domain/entities/store_download_info.dart';
 import 'package:revitool/features/ms_store/domain/entities/store_enums.dart';
 import 'package:revitool/features/ms_store/domain/services/store_service.dart';
+
+import '../../../helpers/fake_appx_repository.dart';
 
 void main() {
   setUpAll(() {
@@ -691,6 +694,315 @@ void main() {
       tempDir.deleteSync(recursive: true);
     });
   });
+
+  group('StoreService.install UWP dependencies', () {
+    late _MockApiClient apiClient;
+    final StorePackageFileDownload xamlX64 = _uwpDownload(
+      id: 'dep-xaml-x64',
+      moniker: 'Microsoft.UI.Xaml.2.8_8.2501.31001.0_x64__8wekyb3d8bbwe',
+      isDependency: true,
+    );
+    final StorePackageFileDownload xamlX86 = _uwpDownload(
+      id: 'dep-xaml-x86',
+      moniker: 'Microsoft.UI.Xaml.2.8_8.2501.31001.0_x86__8wekyb3d8bbwe',
+      arch: 'x86',
+      isDependency: true,
+    );
+    final StorePackageFileDownload vcLibsX64 = _uwpDownload(
+      id: 'dep-vclibs-x64',
+      moniker: 'Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64__8wekyb3d8bbwe',
+      isDependency: true,
+    );
+    final StorePackageFileDownload terminal = _uwpDownload(
+      id: 'main-terminal',
+      moniker: 'Microsoft.WindowsTerminal_1.25.3131.0_neutral_~_8wekyb3d8bbwe',
+      isDependency: false,
+    );
+
+    setUp(() => apiClient = _MockApiClient());
+
+    test(
+      'skips downloading and installing satisfied UWP packages when skipInstalled is true',
+      () async {
+        final recording = _RecordingPackageFileService(apiClient);
+        final appx = FakeAppxRepository(
+          currentUserRows: [
+            _frameworkRow('Microsoft.UI.Xaml.2.8_8.2511.26001.0_x64__8wekyb3d8bbwe'),
+            _frameworkRow('Microsoft.WindowsTerminal_1.26.0.0_x64__8wekyb3d8bbwe'),
+          ],
+        );
+        final StoreService service = _service(
+          apiClient,
+          fileService: recording,
+          appxRepository: appx,
+        );
+        final downloadedPaths = <String>[];
+        final progress = <StorePackageDownloadProgress>[];
+        when(
+          () => apiClient.downloadFile(
+            any<Uri>(),
+            any<String>(),
+            onReceiveProgress: any<ProgressCallback?>(named: 'onReceiveProgress'),
+            cancelToken: any<CancelToken?>(named: 'cancelToken'),
+          ),
+        ).thenAnswer((invocation) async {
+          downloadedPaths.add(invocation.positionalArguments[1] as String);
+          return _response();
+        });
+
+        final IMap<String, List<PackageInfo>> packages = {
+          '9N0DX20HK701': [xamlX64.package, xamlX86.package, terminal.package],
+        }.lock;
+
+        try {
+          final ISet<StorePackageFileDownload> skippedDownloads = await service
+              .download(
+                ring: .releasePreview,
+                packagesByProductId: packages,
+                cancelToken: CancelToken(),
+                skipInstalled: true,
+                onProgress: progress.add,
+              )
+              .then((r) => r.when(success: (v) => v, failure: (e) => throw e));
+
+          expect(downloadedPaths, [endsWith('${xamlX86.package.progressName}.appx')]);
+          expect(progress.last.completedCount, 3);
+          expect(progress.last.fileProgress, 1.0);
+
+          final Result<IMap<String, ProcessResult>> installResult = await service.install(
+            downloads: skippedDownloads,
+          );
+          expect(
+            installResult,
+            isA<Success<IMap<String, ProcessResult>>>()
+                .having((s) => s.value[xamlX64.package.id]?.exitCode, 'xamlX64 exitCode', 0)
+                .having((s) => s.value[xamlX86.package.id]?.exitCode, 'xamlX86 exitCode', 0)
+                .having((s) => s.value[terminal.package.id]?.exitCode, 'terminal exitCode', 0),
+          );
+          expect(recording.appxInstallPaths, [endsWith('${xamlX86.package.progressName}.appx')]);
+
+          downloadedPaths.clear();
+          await service.download(
+            ring: .releasePreview,
+            packagesByProductId: packages,
+            cancelToken: CancelToken(),
+            onProgress: (_) {},
+          );
+          expect(downloadedPaths, hasLength(3));
+        } finally {
+          await service.cleanup();
+        }
+      },
+    );
+
+    test('skips satisfied same-arch dep and neutral main bundle while installing missing arch or newer', () async {
+      final recording = _RecordingPackageFileService(apiClient);
+      final appx = FakeAppxRepository(
+        currentUserRows: [
+          _frameworkRow('Microsoft.UI.Xaml.2.8_8.2511.26001.0_x64__8wekyb3d8bbwe'),
+          _frameworkRow('Microsoft.VCLibs.140.00.UWPDesktop_14.0.30000.0_x64__8wekyb3d8bbwe'),
+          _frameworkRow('Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe'),
+        ],
+      );
+
+      final Result<IMap<String, ProcessResult>> result = await _service(
+        apiClient,
+        fileService: recording,
+        appxRepository: appx,
+      ).install(downloads: {terminal, xamlX64, xamlX86, vcLibsX64}.lock);
+
+      expect(
+        result,
+        isA<Success<IMap<String, ProcessResult>>>()
+            .having((s) => s.value[xamlX64.package.id]?.exitCode, 'skipped dep exitCode', 0)
+            .having((s) => s.value[terminal.package.id]?.exitCode, 'skipped main exitCode', 0),
+      );
+      expect(recording.appxInstallPaths, [xamlX86.path, vcLibsX64.path]);
+    });
+
+    test('absorbs 0x80073D06 on deps and main UWP packages without pre-check', () async {
+      final recording = _RecordingPackageFileService(
+        apiClient,
+        onAppxInstall: (path) async => switch (path) {
+          final p when p == xamlX64.path || p == terminal.path => throw _psError('0x80073D06'),
+          final p when p == xamlX86.path => ProcessResult(0, 1, '', 'HRESULT: 0x80073d06'),
+          _ => ProcessResult(0, 0, '', ''),
+        },
+      );
+      final StoreService service = _service(
+        apiClient,
+        fileService: recording,
+        appxRepository: FakeAppxRepository(bridgeError: FakeBridgeMissing()),
+      );
+
+      final Result<IMap<String, ProcessResult>> withMain = await service.install(
+        downloads: {xamlX64, terminal}.lock,
+      );
+      final Result<IMap<String, ProcessResult>> depsOnly = await service.install(
+        downloads: {xamlX64, xamlX86}.lock,
+      );
+
+      expect(
+        withMain,
+        isA<Success<IMap<String, ProcessResult>>>()
+            .having((s) => s.value[xamlX64.package.id]?.exitCode, 'dep exitCode', 0)
+            .having((s) => s.value[terminal.package.id]?.exitCode, 'main exitCode', 0),
+      );
+      expect(
+        depsOnly,
+        isA<Success<IMap<String, ProcessResult>>>()
+            .having((s) => s.value[xamlX64.package.id]?.exitCode, 'thrown exitCode', 0)
+            .having((s) => s.value[xamlX86.package.id]?.exitCode, 'returned exitCode', 0),
+      );
+      expect(recording.appxInstallPaths, [xamlX64.path, terminal.path, xamlX64.path, xamlX86.path]);
+    });
+
+    test('continues past non-downgrade dependency failure and reflects UWP main outcome', () async {
+      final okRecording = _RecordingPackageFileService(
+        apiClient,
+        onAppxInstall: (path) async =>
+            path == xamlX64.path ? throw _psError('0x80073D02') : ProcessResult(0, 0, '', ''),
+      );
+      final failRecording = _RecordingPackageFileService(
+        apiClient,
+        onAppxInstall: (path) async =>
+            throw _psError(path == xamlX64.path ? '0x80073D02' : '0x80073CF3'),
+      );
+
+      expect(
+        await _service(
+          apiClient,
+          fileService: okRecording,
+        ).install(downloads: {xamlX64, terminal}.lock),
+        isA<Success<IMap<String, ProcessResult>>>(),
+      );
+      expect(okRecording.appxInstallPaths, [xamlX64.path, terminal.path]);
+
+      expect(
+        await _service(
+          apiClient,
+          fileService: failRecording,
+        ).install(downloads: {xamlX64, terminal}.lock),
+        isA<Failure<IMap<String, ProcessResult>>>(),
+      );
+      expect(failRecording.appxInstallPaths, [xamlX64.path, terminal.path]);
+    });
+
+    test(
+      'fails on non-downgrade dep error without active UWP main, main error, or bad hash',
+      () async {
+        final win32 = StorePackageFileDownload(
+          downloadId: 'mixed',
+          ring: .retail,
+          appType: .win32,
+          package: _win32Package(),
+          path: r'C:\temp\app.exe',
+          bytes: 100,
+        );
+        final StorePackageFileDownload hashedDep = _uwpDownload(
+          id: 'dep-bad-hash',
+          moniker: 'Microsoft.UI.Xaml.2.8_8.2501.31001.0_x64__8wekyb3d8bbwe',
+          isDependency: true,
+          digest: 'bad-digest',
+        );
+        final StoreService accessDenied = _service(
+          apiClient,
+          fileService: _RecordingPackageFileService(
+            apiClient,
+            onAppxInstall: (_) async => throw _psError('0x80070005'),
+          ),
+        );
+        final StoreService badHash = _service(
+          apiClient,
+          fileService: _RecordingPackageFileService(apiClient, digestValid: false),
+        );
+
+        expect(
+          await accessDenied.install(downloads: {vcLibsX64}.lock),
+          isA<Failure<IMap<String, ProcessResult>>>(),
+        );
+        expect(
+          await accessDenied.install(downloads: {vcLibsX64, win32}.lock),
+          isA<Failure<IMap<String, ProcessResult>>>(),
+        );
+        expect(
+          await accessDenied.install(downloads: {terminal}.lock),
+          isA<Failure<IMap<String, ProcessResult>>>(),
+        );
+        expect(
+          await badHash.install(downloads: {hashedDep, terminal}.lock),
+          isA<Failure<IMap<String, ProcessResult>>>(),
+        );
+      },
+    );
+
+    test('installAppxDependency skips satisfied bundled files and absorbs 0x80073D06', () async {
+      const bundledDir = r'C:\Program Files\Revision Tool\packages\appx';
+      const fileName = 'Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe.appx';
+      const bundledPath = '$bundledDir\\$fileName';
+      final skippedRecording = _RecordingPackageFileService(apiClient);
+      final downgradeRecording = _RecordingPackageFileService(
+        apiClient,
+        onAppxInstall: (_) async => throw _psError('0x80073D06'),
+      );
+
+      expect(
+        await _service(
+          apiClient,
+          fileService: skippedRecording,
+          appxRepository: FakeAppxRepository(
+            currentUserRows: [
+              _frameworkRow('Microsoft.VCLibs.140.00_14.0.33728.0_x64__8wekyb3d8bbwe'),
+            ],
+          ),
+        ).installAppxDependency(bundledPath),
+        isA<Success<ProcessResult>>().having((s) => s.value.exitCode, 'exitCode', 0),
+      );
+      expect(skippedRecording.appxInstallPaths, isEmpty);
+
+      expect(
+        await _service(
+          apiClient,
+          fileService: downgradeRecording,
+        ).installAppxDependency(bundledPath),
+        isA<Success<ProcessResult>>().having((s) => s.value.exitCode, 'exitCode', 0),
+      );
+      expect(downgradeRecording.appxInstallPaths, [bundledPath]);
+    });
+
+    test('install with skipInstalled false forces Add-AppxPackage when installed', () async {
+      final appx = FakeAppxRepository(
+        currentUserRows: [
+          _frameworkRow('Microsoft.UI.Xaml.2.8_8.2511.26001.0_x64__8wekyb3d8bbwe'),
+          _frameworkRow('Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe'),
+        ],
+      );
+      final recording = _RecordingPackageFileService(
+        apiClient,
+        onAppxInstall: (path) async =>
+            path == xamlX64.path ? throw _psError('0x80073D06') : ProcessResult(0, 0, '', ''),
+      );
+      final Result<IMap<String, ProcessResult>> reinstall = await _service(
+        apiClient,
+        fileService: recording,
+        appxRepository: appx,
+      ).install(downloads: {xamlX64, terminal}.lock, skipInstalled: false);
+
+      expect(reinstall, isA<Success<IMap<String, ProcessResult>>>());
+      expect(recording.appxInstallPaths, [xamlX64.path, terminal.path]);
+
+      final Result<IMap<String, ProcessResult>> forcedMainDowngrade = await _service(
+        apiClient,
+        fileService: _RecordingPackageFileService(
+          apiClient,
+          onAppxInstall: (_) async => throw _psError('0x80073D06'),
+        ),
+        appxRepository: appx,
+      ).install(downloads: {terminal}.lock, skipInstalled: false);
+
+      expect(forcedMainDowngrade, isA<Failure<IMap<String, ProcessResult>>>());
+    });
+  });
 }
 
 final class _MockApiClient() extends Mock implements ApiClient;
@@ -766,15 +1078,27 @@ final class _FakeUwpXmlParser() extends UwpXmlParser {
 }
 
 /// Intercepts install calls without executing real processes.
-final class _RecordingPackageFileService(super.api) extends PackageFileService {
+final class _RecordingPackageFileService(
+  super.api, {
+  final Future<ProcessResult> Function(String path)? onAppxInstall,
+  final bool digestValid = true,
+}) extends PackageFileService {
   final win32InstallPaths = <String>[];
+  final appxInstallPaths = <String>[];
 
   @override
   Future<bool> verifyFileDigest({
     required File file,
     required String digest,
     required String algorithm,
-  }) async => true;
+  }) async => digestValid;
+
+  @override
+  Future<ProcessResult> runAppxInstall(String path) async {
+    appxInstallPaths.add(path);
+    if (onAppxInstall case final handler?) return handler(path);
+    return ProcessResult(0, 0, '', '');
+  }
 
   @override
   Future<ProcessResult> runWin32Install(String path, List<String> args) async {
@@ -818,11 +1142,58 @@ StoreService _service(
   StoreRepository? uwpRepository,
   StoreRepository? win32Repository,
   PackageFileService? fileService,
+  AppxRepository? appxRepository,
 }) => StoreService(
   uwpRepository: uwpRepository ?? _FakeStoreRepository(<String, Set<PackageInfo>>{}),
   win32Repository: win32Repository ?? _FakeStoreRepository(<String, Set<PackageInfo>>{}),
   fileService: fileService ?? PackageFileService(apiClient),
+  appxRepository: appxRepository,
 );
+
+StorePackageFileDownload _uwpDownload({
+  required String id,
+  required String moniker,
+  required bool isDependency,
+  String arch = 'x64',
+  String? digest,
+}) {
+  final ext = isDependency ? 'appx' : 'msixbundle';
+  final folder = isDependency ? r'C:\temp\Dependencies' : r'C:\temp';
+  return StorePackageFileDownload(
+    downloadId: '9N0DX20HK701',
+    ring: .releasePreview,
+    appType: .uwp,
+    package: PackageInfo(
+      id: id,
+      isDependency: isDependency,
+      uri: '',
+      arch: arch,
+      fileModel: FileModel(
+        fileName: moniker,
+        fileType: ext,
+        packageFullName: moniker,
+        digest: digest,
+        digestAlgorithm: digest == null ? null : 'SHA256',
+      ),
+    ),
+    path: '$folder\\$moniker.$ext',
+    bytes: 100,
+  );
+}
+
+PackageIdentityModel _frameworkRow(String fullName) {
+  final [String name, _, _, _, ..., String publisherId] = fullName.split('_');
+  return PackageIdentityModel(
+    fullName: fullName,
+    name: name,
+    familyName: '${name}_$publisherId',
+    publisherId: publisherId,
+    isFramework: true,
+  );
+}
+
+ProcessException _psError(String hresult) =>
+    ProcessException('powershell.exe', const [], 'Deployment failed with HRESULT: $hresult', 1);
 
 PackageInfo _sharedPackage({
   String id = 'package',

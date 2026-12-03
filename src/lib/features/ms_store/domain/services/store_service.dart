@@ -10,9 +10,9 @@ import '../../../../core/extensions/int_bytes.dart';
 import '../../../../core/services/win_registry_service.dart';
 import '../../../../core/utils/base_service.dart';
 import '../../../../utils.dart';
+import '../../../appx/appx.dart';
 import '../../data/repositories/ms_store_repository.dart';
 import '../../data/services/package_file_service.dart';
-
 import '../entities/package_info.dart';
 import '../entities/package_version.dart';
 import '../entities/product_details.dart';
@@ -27,6 +27,7 @@ final storeServiceProvider = Provider<StoreService>((ref) {
     uwpRepository: ref.read(uwpStoreRepositoryProvider),
     win32Repository: ref.read(win32StoreRepositoryProvider),
     fileService: ref.read(storePackageFileServiceProvider),
+    appxRepository: ref.read(appxRepositoryProvider),
   );
 });
 
@@ -34,6 +35,7 @@ final class const StoreService({
   required final StoreRepository _uwpRepository,
   required final StoreRepository _win32Repository,
   required final PackageFileService _fileService,
+  final AppxRepository? _appxRepository,
 }) with BaseService {
   static final _locks = <String, RandomAccessFile>{};
 
@@ -219,6 +221,7 @@ final class const StoreService({
     required void Function(StorePackageDownloadProgress) onProgress,
     required CancelToken cancelToken,
     String? downloadPath,
+    bool skipInstalled = false,
   }) async {
     return run(() async {
       if (downloadPath != null && downloadPath.isNotEmpty) {
@@ -252,6 +255,23 @@ final class const StoreService({
         final String productId = item.productId;
         final StoreAppType type = StoreAppType.fromProductId(productId)!;
 
+        var skipDownload = false;
+        if (skipInstalled && type == .uwp && await _isInstalledAtOrAbove(package.progressName)) {
+          logger.i('Skipping download for ${package.progressName}: equal or newer installed');
+          downloads.add(
+            StorePackageFileDownload(
+              downloadId: downloadId,
+              ring: ring,
+              appType: type,
+              package: package,
+              path: '',
+              bytes: 0,
+              alreadyInstalled: true,
+            ),
+          );
+          skipDownload = true;
+        }
+
         // Build local path
         final String tempDir = downloadPath ?? _fileService.downloadPath(downloadId, ring);
         final String fileName = package.downloadName;
@@ -263,9 +283,8 @@ final class const StoreService({
         }
 
         // Use cache if valid
-        var cacheHit = false;
         final cachedFile = File(storedPath);
-        if (cachedFile.existsSync()) {
+        if (!skipDownload && cachedFile.existsSync()) {
           final bool valid = package.hasDigest
               ? await _fileService.verifyFileDigest(
                   file: cachedFile,
@@ -284,11 +303,11 @@ final class const StoreService({
                 bytes: package.expectedBytes,
               ),
             );
-            cacheHit = true;
+            skipDownload = true;
             _trackDownloadedFile(storedPath);
           }
         }
-        if (cacheHit) {
+        if (skipDownload) {
           completedCount++;
           downloadedBytes += package.expectedBytes;
           onProgress(
@@ -402,54 +421,167 @@ final class const StoreService({
     });
   }
 
+  static const _downgradeHresult = '0x80073d06';
+  static final _pathSeparator = RegExp(r'[/\\]');
+
+  static ProcessResult _okResult() => ProcessResult(0, 0, '', '');
+
+  static bool _isDowngrade(Object error) => switch (error) {
+    ProcessException(:final message) => message,
+    ProcessResult(:final stderr, :final stdout) => '$stderr\n$stdout',
+    _ => '$error',
+  }.toLowerCase().contains(_downgradeHresult);
+
+  Future<bool> _isInstalledAtOrAbove(String monikerText) async {
+    if ((_appxRepository, PackageMoniker.tryParse(monikerText)) case (
+      final repo?,
+      final candidate?,
+    )) {
+      try {
+        final List<PackageIdentityModel> rows = await repo.findForCurrentUser(
+          familyName: candidate.familyName,
+        );
+        return rows.any((r) => PackageMoniker.tryParse(r.fullName)?.satisfies(candidate) ?? false);
+      } on Object catch (error, stackTrace) {
+        logger.w('Version check failed for $monikerText', error: error, stackTrace: stackTrace);
+      }
+    }
+    return false;
+  }
+
+  bool _absorbAppxFailure(
+    String name,
+    Object failure, {
+    required bool absorbDowngrade,
+    required bool deferFailure,
+    StackTrace? stackTrace,
+  }) {
+    if (absorbDowngrade && _isDowngrade(failure)) {
+      logger.i('Skipping $name: higher version already installed');
+      return true;
+    }
+    if (!deferFailure) return false;
+    logger.w(
+      'Dependency $name failed; continuing with main package',
+      error: failure is ProcessResult ? failure.stderr : failure,
+      stackTrace: stackTrace,
+    );
+    return true;
+  }
+
+  Future<void> _verifyDigest(StorePackageFileDownload download) async {
+    final StorePackageFileDownload(:package, :path) = download;
+    if ((package.digest, package.algorithm) case (final digest?, final algorithm?)
+        when digest.isNotEmpty && algorithm.isNotEmpty) {
+      final bool ok = await _fileService.verifyFileDigest(
+        file: File(path),
+        digest: digest,
+        algorithm: algorithm,
+      );
+      if (!ok) throw Exception('Hash verification failed for ${package.progressName}');
+      logger.i('Hash verified for ${package.progressName}');
+    } else {
+      logger.w('Hash verification unavailable for ${package.progressName}');
+    }
+  }
+
+  Future<ProcessResult> _installAppx(
+    String path, {
+    required String name,
+    required bool skipInstalled,
+    required bool absorbDowngrade,
+    required bool deferFailure,
+    Future<void> Function()? verify,
+  }) async {
+    if (skipInstalled && await _isInstalledAtOrAbove(name)) {
+      logger.i('Skipping $name: equal or newer version already installed');
+      return _okResult();
+    }
+    if (verify case final check?) await check();
+
+    try {
+      final ProcessResult result = await _fileService.runAppxInstall(path);
+      if (result.exitCode == 0) return result;
+      return _absorbAppxFailure(
+            name,
+            result,
+            absorbDowngrade: absorbDowngrade,
+            deferFailure: deferFailure,
+          )
+          ? _okResult()
+          : result;
+    } on Object catch (error, stackTrace) {
+      if (_absorbAppxFailure(
+        name,
+        error,
+        absorbDowngrade: absorbDowngrade,
+        deferFailure: deferFailure,
+        stackTrace: stackTrace,
+      )) {
+        return _okResult();
+      }
+      rethrow;
+    }
+  }
+
+  Future<Result<ProcessResult>> installAppxDependency(String path) => run(
+    () => _installAppx(
+      path,
+      name: path.split(_pathSeparator).last,
+      skipInstalled: true,
+      absorbDowngrade: true,
+      deferFailure: false,
+    ),
+  );
+
   /// Installs a mixed set of downloads. UWP dependencies are installed first.
   Future<Result<IMap<String, ProcessResult>>> install({
     required ISet<StorePackageFileDownload> downloads,
-  }) async {
-    return run(() async {
-      if (downloads.isEmpty) {
-        throw ArgumentError.value(downloads, 'downloads', 'Must not be empty');
+    bool skipInstalled = true,
+  }) => run(() async {
+    if (downloads.isEmpty) {
+      throw ArgumentError.value(downloads, 'downloads', 'Must not be empty');
+    }
+
+    // ISet iteration preserves insertion order; concat deps-first without
+    // allocating an intermediate growable List.
+    final IList<StorePackageFileDownload> ordered = downloads
+        .where((d) => d.appType == .uwp && d.package.isDependency)
+        .followedBy(downloads.where((d) => !(d.appType == .uwp && d.package.isDependency)))
+        .toIList();
+    final bool hasUwpMain = ordered.any(
+      (d) => d.appType == .uwp && !d.package.isDependency && !d.alreadyInstalled,
+    );
+
+    // Mutable buffer, locked into an IMap once at the end: one O(n) build
+    // instead of an n-deep unflushed chain of `IMap.add` nodes.
+    final results = <String, ProcessResult>{};
+    for (final download in ordered) {
+      final StorePackageFileDownload(:appType, :package, :path, :alreadyInstalled) = download;
+      final ProcessResult installResult;
+      if (alreadyInstalled) {
+        installResult = _okResult();
+      } else if (appType == .uwp) {
+        installResult = await _installAppx(
+          path,
+          name: package.progressName,
+          skipInstalled: skipInstalled,
+          absorbDowngrade: skipInstalled || package.isDependency,
+          deferFailure: package.isDependency && hasUwpMain,
+          verify: () => _verifyDigest(download),
+        );
+      } else {
+        await _verifyDigest(download);
+        installResult = await _fileService.runWin32Install(
+          path,
+          package.commandLines?.split(' ') ?? const [],
+        );
       }
-
-      // ISet iteration preserves insertion order; concat deps-first without
-      // allocating an intermediate growable List.
-      final IList<StorePackageFileDownload> ordered = downloads
-          .where((d) => d.appType == .uwp && d.package.isDependency)
-          .followedBy(downloads.where((d) => !(d.appType == .uwp && d.package.isDependency)))
-          .toIList();
-
-      // Mutable buffer, locked into an IMap once at the end: one O(n) build
-      // instead of an n-deep unflushed chain of `IMap.add` nodes.
-      final results = <String, ProcessResult>{};
-      for (final download in ordered) {
-        final PackageInfo package = download.package;
-        if (package.hasDigest) {
-          final bool ok = await _fileService.verifyFileDigest(
-            file: File(download.path),
-            digest: package.digest!,
-            algorithm: package.algorithm!,
-          );
-          if (!ok) {
-            throw Exception('Hash verification failed for ${package.progressName}');
-          }
-          logger.i('Hash verified for ${package.progressName}');
-        } else {
-          logger.w('Hash verification unavailable for ${package.progressName}');
-        }
-
-        final ProcessResult installResult = switch (download.appType) {
-          .uwp => await _fileService.runAppxInstall(File(download.path).path),
-          .win32 => await _fileService.runWin32Install(
-            File(download.path).path,
-            package.commandLines?.split(' ') ?? const [],
-          ),
-        };
-        results[package.id] = installResult;
-        if (installResult.exitCode == 0) _unlockFile(download.path);
-      }
-      return .fromEntries(results.entries);
-    });
-  }
+      results[package.id] = installResult;
+      if (installResult.exitCode == 0 && path.isNotEmpty) _unlockFile(path);
+    }
+    return .fromEntries(results.entries);
+  });
 
   Future<Result<void>> cleanup() => run(() async {
     releaseDownloadLocks();

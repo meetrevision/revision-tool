@@ -51,6 +51,7 @@ final class const StorePackageFileDownload({
   required final PackageInfo package,
   required final String path,
   required final int bytes,
+  final bool alreadyInstalled = false,
 });
 
 extension StorePackageFileDownloadsX on ISet<StorePackageFileDownload> {

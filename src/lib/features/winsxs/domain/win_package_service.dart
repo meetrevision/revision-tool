@@ -432,6 +432,7 @@ Future<void> _installStorePackages({
         ring: ring,
         packagesByProductId: packagesByProductId,
         cancelToken: CancelToken(),
+        skipInstalled: true,
         onProgress: (_) {},
       )
       .then((r) => r.when(success: (v) => v, failure: (e) => throw e));

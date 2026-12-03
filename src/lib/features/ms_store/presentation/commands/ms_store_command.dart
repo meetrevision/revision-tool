@@ -72,6 +72,7 @@ class MSStoreCommand({required final StoreService _service}) extends Command<voi
             ring: ring,
             packagesByProductId: packagesByProductId,
             cancelToken: CancelToken(),
+            skipInstalled: !downloadOnly,
             onProgress: (progress) {
               stdout.write(
                 '\rDownloading ${progress.fileName}: ${(progress.fileProgress * 100).toStringAsFixed(1)}%',
@@ -141,9 +142,9 @@ class MSStoreCommand({required final StoreService _service}) extends Command<voi
 
     for (final file in files) {
       logger.i('$name: Installing bundled ${p.basename(file.path)}');
-      final ProcessResult result = await runPSCommand(
-        'Add-AppxPackage -Path "${file.path}" -ForceApplicationShutdown',
-      );
+      final ProcessResult result = await _service
+          .installAppxDependency(file.path)
+          .then((r) => r.when(success: (v) => v, failure: (e) => throw e));
       if (result.exitCode != 0) {
         throw Exception('Bundled AppX install failed (${result.exitCode}): ${result.stderr}');
       }
