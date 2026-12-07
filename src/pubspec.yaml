@@ -6,14 +6,14 @@ publish_to: "none"
 version: 1.0.0+1
 
 environment:
-  sdk: ^3.13.2
+  sdk: ^3.14.0
 
 dependencies:
   flutter:
     sdk: flutter
 
   # Localization
-  slang: ^4.19.2
+  slang: ^4.19.3
   slang_flutter: ^4.19.0
 
   # UI
@@ -28,12 +28,12 @@ dependencies:
     git:
       # url: https://github.com/melo936/window_plus
       url: https://github.com/alexmercerind/window_plus
-  adaptive_palette: ^3.1.0
+  adaptive_palette: ^3.2.1
 
   # State management
-  riverpod: ^3.4.3 # for CLI
-  flutter_riverpod: ^3.4.3
-  riverpod_annotation: ^4.0.7
+  riverpod: ^3.5.0 # for CLI
+  flutter_riverpod: ^3.5.0
+  riverpod_annotation: ^4.0.8
 
   # Path
   path: ^1.9.1
@@ -42,7 +42,7 @@ dependencies:
   dio: ^5.11.1
 
   # Shell
-  process_run: ^1.4.1
+  process_run: ^1.4.4+2
 
   # Interactivity with Windows
   win32: ^6.4.0
@@ -61,14 +61,14 @@ dependencies:
   args: ^2.7.0
 
   # Routing
-  go_router: ^18.1.2
+  go_router: ^18.1.5
 
   # Other
   collection: ^1.19.1
-  fast_immutable_collections: ^12.0.0
+  fast_immutable_collections: ^12.0.2
   xml: ^7.0.1
   crypto: ^3.0.8
-  flutter_svg: ^2.3.2
+  flutter_svg: ^2.5.1
 
   # Code generation dependencies
   analyzer: ^14.7.0
@@ -76,20 +76,20 @@ dependencies:
   code_builder: ^4.13.0
   source_gen: ^4.3.1
 
-  vector_graphics: ^1.2.5
+  vector_graphics: ^1.3.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
-  riverpod_lint: ^3.1.9
+  riverpod_lint: ^3.2.0
   build_runner: ^2.16.2
   freezed: ^4.0.3
   json_serializable: ^6.15.2
-  riverpod_generator: ^4.0.9
+  riverpod_generator: ^4.0.10
   mocktail: ^1.0.5
   slang_build_runner: ^4.19.0
-  melos: ^8.10.0
+  melos: ^8.10.2
 
 workspace:
   - packages/revitool_native
